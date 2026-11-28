@@ -51,6 +51,8 @@ export type PearlWallet = {
 };
 
 const hardened = 0x80000000;
+/** Input sequence that opts a transaction in to Replace-By-Fee (BIP 125), so it can be sped up. */
+export const replaceableSequence = 0xfffffffd;
 const curveOrder = secp256k1.Point.Fn.ORDER;
 const txidPattern = /^[0-9a-f]{64}$/i;
 const coinbaseParent = '0'.repeat(64);
@@ -276,6 +278,7 @@ export function openPearlWallet(value: string, network: PearlNetwork = 'testnet2
       transaction.addInput({
         txid: input.txid.toLowerCase(),
         index: input.vout,
+        sequence: replaceableSequence,
         nonWitnessUtxo: verified.raw,
         tapInternalKey: owned.tapInternalKey,
         witnessUtxo: { amount: verified.amount, script: verified.script },

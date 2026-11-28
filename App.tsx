@@ -19,7 +19,8 @@ import Feather from './src/Feather';
 import Onboarding from './src/Onboarding';
 import { Glass, PearletMark, PearlBackdrop, PearlButtonFill, PearlMotionProvider, PrlGlyph, palette } from './src/PearlDesign';
 import Glyph, { type GlyphName } from './src/Glyphs';
-import AppLock from './src/AppLock';
+import AppLock, { useLockSession } from './src/AppLock';
+import { visibleWallets } from './src/lock-core';
 import { PearlLoader, PressScale, Rise, Shimmer, haptic, useCountUp, useReduceMotion } from './src/motion';
 import { PreferencesProvider, usePreferences } from './src/preferences';
 import { parsePaymentRequest } from './src/payment-uri';
@@ -79,6 +80,11 @@ function WalletApp() {
   const previousId = useRef<string | null>(null);
   // Wallets left in the keychain by an earlier install wait for the user's choice.
   const [found, setFound] = useState<boolean | null>(null);
+  // After the decoy PIN, only decoy wallets are listed or opened.
+  const lock = useLockSession();
+  const decoy = lock.mode === 'decoy';
+  const decoyIds = network ? lock.decoyWallets[network] : [];
+  const visible = wallets ? visibleWallets(wallets, lock.mode, decoyIds) : null;
 
   useEffect(() => {
     if (!network || found !== false) return;
@@ -88,15 +94,18 @@ function WalletApp() {
       const list = await readWalletList(network);
       const saved = await readActiveWalletId(network);
       if (!alive) return;
+      const shown = visibleWallets(list, lock.mode, lock.decoyWallets[network]);
       setWallets(list);
-      setActiveId(saved && list.some(entry => entry.id === saved) ? saved : list[0]?.id ?? newWalletId());
+      setActiveId(saved && shown.some(entry => entry.id === saved) ? saved : shown[0]?.id ?? newWalletId());
     })().catch(() => {
       if (alive) setFailed(true);
     });
     return () => {
       alive = false;
     };
-  }, [network, found]);
+    // The decoy list is read once per network; wallets added meanwhile are already shown.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [network, found, lock.mode]);
 
   function updateWallets(next: WalletEntry[]) {
     setWallets(next);
@@ -108,7 +117,7 @@ function WalletApp() {
     if (!network || id === activeId) return;
     previousId.current = null;
     setActiveId(id);
-    void saveActiveWalletId(network, id).catch(() => {});
+    if (!decoy) void saveActiveWalletId(network, id).catch(() => {});
   }
 
   function addWallet() {
@@ -126,8 +135,12 @@ function WalletApp() {
     const known = wallets.find(entry => entry.id === activeId);
     if (known && Boolean(known.watchOnly) === watchOnly) return;
     previousId.current = null;
-    updateWallets(addWalletEntry(wallets, activeId, known?.name ?? suggestWalletName(wallets, watchOnly), watchOnly));
-    void saveActiveWalletId(network, activeId).catch(() => {});
+    // After the decoy PIN, name it from the decoy list so hidden wallets leave no gap in the numbering.
+    const named = decoy ? visibleWallets(wallets, lock.mode, decoyIds) : wallets;
+    updateWallets(addWalletEntry(wallets, activeId, known?.name ?? suggestWalletName(named, watchOnly), watchOnly));
+    // A wallet added after the decoy PIN belongs to the decoy set.
+    if (decoy) void lock.setDecoyWallet(network, activeId, true).catch(() => {});
+    else void saveActiveWalletId(network, activeId).catch(() => {});
   }
 
   function renameWallet(id: string, name: string) {
@@ -139,10 +152,12 @@ function WalletApp() {
     if (!network || !wallets) return;
     const next = removeWalletEntry(wallets, activeId);
     updateWallets(next);
-    const id = next[0]?.id ?? newWalletId();
+    if (decoyIds.includes(activeId)) void lock.setDecoyWallet(network, activeId, false).catch(() => {});
+    const shown = visibleWallets(next, lock.mode, decoyIds.filter(id => id !== activeId));
+    const id = shown[0]?.id ?? newWalletId();
     previousId.current = null;
     setActiveId(id);
-    void saveActiveWalletId(network, id).catch(() => {});
+    if (!decoy) void saveActiveWalletId(network, id).catch(() => {});
   }
 
   async function loadNetwork() {
@@ -173,7 +188,7 @@ function WalletApp() {
 
   if (found && !failed) return <FoundWallets onDone={() => setFound(false)} />;
 
-  if (!network || !wallets) {
+  if (!network || !wallets || !visible) {
     if (!failed) return <LaunchLoader />;
     return (
       <SafeAreaView style={styles.centeredScreen}>
@@ -184,14 +199,14 @@ function WalletApp() {
     );
   }
 
-  const activeEntry = wallets.find(entry => entry.id === activeId);
+  const activeEntry = visible.find(entry => entry.id === activeId);
   return (
     <WalletHome
       key={network + ':' + activeId}
       network={network}
       walletId={activeId}
       walletName={activeEntry?.name ?? 'New wallet'}
-      wallets={wallets}
+      wallets={visible}
       onSwitchNetwork={switchNetwork}
       onSelectWallet={selectWallet}
       onAddWallet={addWallet}
@@ -515,6 +530,10 @@ function WalletHome({
           networkReady={networkReady}
           pending={wallet.pending}
           pearls={snapshot?.pearls ?? []}
+          frozenPearls={wallet.frozen}
+          onToggleFreeze={wallet.toggleFreeze}
+          onPrepareSpeedUp={wallet.prepareFaster}
+          onLoadPayouts={() => wallet.loadPayouts()}
           mining={snapshot?.mining ?? null}
           onClose={() => setSheet(null)}
           onSwitchNetwork={onSwitchNetwork}

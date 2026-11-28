@@ -102,6 +102,8 @@ test('signs a two-input exact-output payment, with fee and per-input signatures 
     const transaction = Transaction.fromRaw(hex.decode(signed.hex));
     assert.equal(transaction.id, signed.txid);
     assert.equal(transaction.version, 1);
+    // Every input opts in to Replace-By-Fee so the transfer can be sped up.
+    for (const position of inputs.keys()) assert.equal(transaction.getInput(position).sequence, 0xfffffffd);
     assert.equal(signed.vsize, 212);
     assert.equal(estimatePaymentVsize(2, true), signed.vsize);
     assert.equal(estimatePaymentVsize(1, false), 111);

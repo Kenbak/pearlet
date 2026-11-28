@@ -10,9 +10,13 @@ import {
   type PearlTransaction,
   type PearlUtxo,
 } from './pearl-indexer.ts';
+import { bech32m, hex } from '@scure/base';
+import { Transaction } from '@scure/btc-signer/transaction.js';
+
 import {
   estimatePaymentVsize,
   pearlAddressScriptHex,
+  replaceableSequence,
   validatePearlAddress,
   verifyPearlPrevout,
   watchKeyAddress,
@@ -34,6 +38,8 @@ export type WalletActivity = {
   amountGrains: number;
   feeGrains?: number;
   recipient?: string;
+  /** False while the transfer waits in the mempool. */
+  confirmed: boolean;
 };
 
 export type PreparedSend = {
@@ -42,6 +48,8 @@ export type PreparedSend = {
   feeGrains: number;
   /** Optional tip to Pearlet, paid as a second output. */
   tipGrains?: number;
+  /** Speed up: the pending transfer this one replaces, and the fee it paid. */
+  replaces?: { txid: string; feeGrains: number };
 };
 
 export type PendingSend = PreparedSend & { txid: string };
@@ -99,6 +107,8 @@ export type StoredPayment = PendingSend & {
   /** Set when change returns to a fresh address instead of `address`. */
   changeAddress?: string;
   inputIds: string[];
+  /** A speed-up: the transfer it replaces. If that one confirms instead, this entry is settled. */
+  replacesTxid?: string;
 };
 
 export { pearlTestnetExplorer } from './pearl-indexer.ts';
@@ -128,6 +138,7 @@ function toActivity(activity: PearlActivity): WalletActivity {
     amountGrains: toSafeGrains(activity.amountGrains),
     feeGrains: activity.kind === 'receive' ? undefined : toSafeGrains(activity.feeGrains),
     recipient: activity.counterparty ?? undefined,
+    confirmed: activity.confirmations > 0,
   };
 }
 
@@ -354,6 +365,7 @@ export async function preparePayment(
   chosenPearls?: readonly string[],
   withTip = false,
   sendAll = false,
+  frozenPearls: readonly string[] = [],
 ): Promise<SpendPlan> {
   const { address, network, miningAddress } = identity;
   const { label, hrp, coinbaseMaturity } = pearlNetworks[network];
@@ -377,8 +389,11 @@ export async function preparePayment(
   if (!tip.inSync || !tip.inSyncMempool) throw new Error(`The ${label} indexer is still syncing. Try again shortly.`);
 
   const chosen = chosenPearls?.length ? new Set(chosenPearls) : null;
+  const frozen = new Set(frozenPearls);
+  if (chosen && [...chosen].some(id => frozen.has(id))) throw new Error('Unfreeze a pearl before choosing it.');
   const candidates = confirmedUtxos(utxos)
     .filter(utxo => isMature(utxo, utxo.coinbase, network))
+    .filter(utxo => !frozen.has(outpointId(utxo)))
     .filter(utxo => !chosen || chosen.has(outpointId(utxo)))
     .sort((left, right) => left.valueGrains === right.valueGrains
       ? outpointId(left).localeCompare(outpointId(right))
@@ -459,6 +474,206 @@ export async function preparePayment(
   throw new Error(`Your spendable ${label} balance cannot cover the amount and fee.`);
 }
 
+/** The Pearl address for a Taproot (v1) or Merkle-root (v2) output script, or null for anything else. */
+export function scriptAddress(scriptHex: string, network: PearlNetwork): string | null {
+  const script = hex.decode(scriptHex);
+  if (script.length !== 34 || (script[0] !== 0x51 && script[0] !== 0x52) || script[1] !== 32) return null;
+  const address = bech32m.encode(pearlNetworks[network].hrp, [script[0] - 0x50, ...bech32m.toWords(script.subarray(2))]);
+  return validatePearlAddress(address, network);
+}
+
+/** Pearl's minimum relay fee: a replacement pays for its own size on top of the fee it replaces. */
+const minRelayGrainsPerVbyte = 1;
+
+/** The fee a replacement needs: the target rate, its own relay fee on top of the old fee, and a strictly higher rate. */
+export function replacementFee(vsize: number, feeRate: number, oldFeeGrains: number, oldVsize: number): number {
+  let fee = Math.max(feeRate * vsize, oldFeeGrains + minRelayGrainsPerVbyte * vsize);
+  // The node compares rates per 1,000 vbytes with integer division.
+  const oldRate = Math.floor((oldFeeGrains * 1000) / oldVsize);
+  while (Math.floor((fee * 1000) / vsize) <= oldRate) fee += 1;
+  return fee;
+}
+
+/**
+ * Choose a replacement for a pending transfer: keep every original input, the
+ * recipient amount and the tip, and pay the higher fee from change. Add more
+ * inputs only when change cannot cover it.
+ */
+export function selectReplacement(
+  amounts: readonly number[],
+  originalCount: number,
+  outputTotal: number,
+  feeRate: number,
+  oldFeeGrains: number,
+  oldVsize: number,
+  network: PearlNetwork = 'testnet2',
+  extraOutputs = 0,
+): { count: number; feeGrains: number; changeGrains: number } | null {
+  if (!Number.isSafeInteger(feeRate) || feeRate < 1 || feeRate > pearlNetworks[network].maxFeeRate) {
+    throw new Error('The indexer returned an unexpected fee rate. Refresh and try again.');
+  }
+  let total = amounts.slice(0, originalCount).reduce((sum, value) => sum + value, 0);
+  for (let count = originalCount; count <= amounts.length; count += 1) {
+    if (count > originalCount) total += amounts[count - 1];
+    if (!Number.isSafeInteger(total)) throw new Error('The total inputs exceed the supported amount range.');
+    const withChange = estimatePaymentVsize(count, true, extraOutputs);
+    if (withChange > maxStandardVsize) break;
+    const changeFee = replacementFee(withChange, feeRate, oldFeeGrains, oldVsize);
+    const changeGrains = total - outputTotal - changeFee;
+    if (changeGrains >= dustGrains) return { count, feeGrains: changeFee, changeGrains };
+    const without = estimatePaymentVsize(count, false, extraOutputs);
+    const remaining = total - outputTotal;
+    if (remaining >= replacementFee(without, feeRate, oldFeeGrains, oldVsize)) {
+      return { count, feeGrains: remaining, changeGrains: 0 };
+    }
+  }
+  return null;
+}
+
+/**
+ * Speed up a pending transfer this wallet sent: build a replacement that pays
+ * the same recipient the same amount at the fast fee rate (Replace-By-Fee).
+ */
+export async function prepareSpeedUp(
+  identity: WalletIdentity,
+  txid: string,
+  signal?: AbortSignal,
+  frozenPearls: readonly string[] = [],
+): Promise<SpendPlan> {
+  const { network, address } = identity;
+  const { label, coinbaseMaturity } = pearlNetworks[network];
+  if (identity.watchOnly) throw new Error('This is a watch-only wallet. Speed it up from the wallet that holds its recovery phrase.');
+  const [pending, tip, feeRate] = await Promise.all([
+    getTransaction(txid, signal, network),
+    getPearlTip(network, signal),
+    getFeeRate(signal, network, feeSpeedBlocks.fast),
+  ]);
+  if (!tip.inSync || !tip.inSyncMempool) throw new Error(`The ${label} indexer is still syncing. Try again shortly.`);
+  if (pending.confirmations > 0) throw new Error('This transfer has already confirmed.');
+
+  const raw = Transaction.fromRaw(hex.decode(pending.hex), { allowUnknownOutputs: true });
+  const signalsReplacement = Array.from({ length: raw.inputsLength }, (_, index) => raw.getInput(index))
+    .some(input => (input.sequence ?? 0xffffffff) <= replaceableSequence);
+  if (!signalsReplacement) {
+    throw new Error('This transfer was sent before Pearlet could speed up transfers. It will still confirm on its own.');
+  }
+
+  const owned = new Map(walletAddresses(identity).map(entry => [entry.scriptHex, entry]));
+  const inputs: PearlSpendInput[] = [];
+  for (let position = 0; position < raw.inputsLength; position += 1) {
+    const input = raw.getInput(position);
+    if (!input.txid || input.index === undefined) throw new Error('This transfer could not be read.');
+    const parent = await getTransaction(hex.encode(input.txid), signal, network);
+    const output = parent.outputs.find(candidate => candidate.n === input.index);
+    const ownedInput = output && owned.get(output.scriptHex);
+    if (!output || !ownedInput) throw new Error('Only transfers sent from this wallet can be sped up.');
+    const spend = {
+      txid: parent.txid,
+      vout: input.index,
+      amountGrains: toSafeGrains(output.valueGrains),
+      scriptHex: output.scriptHex,
+      rawTxHex: parent.hex,
+      index: ownedInput.index,
+    };
+    verifyPearlPrevout(spend);
+    inputs.push(spend);
+  }
+
+  const tipScript = network === 'mainnet' ? pearlAddressScriptHex(supportAddress, network) : null;
+  let recipient: { address: string; amountGrains: number } | null = null;
+  let tipOutput: { address: string; amountGrains: number } | null = null;
+  let change: { index: number; address: string } | null = null;
+  const outputs = Array.from({ length: raw.outputsLength }, (_, index) => raw.getOutput(index));
+  for (const output of outputs) {
+    if (!output.script || output.amount === undefined) throw new Error('This transfer could not be read.');
+    const scriptHex = hex.encode(output.script);
+    const amountGrains = toSafeGrains(output.amount);
+    const ownedOutput = owned.get(scriptHex);
+    const outputAddress = scriptAddress(scriptHex, network);
+    if (ownedOutput && !change) change = { index: ownedOutput.index, address: ownedOutput.address };
+    else if (!recipient && outputAddress && !ownedOutput) recipient = { address: outputAddress, amountGrains };
+    else if (!tipOutput && scriptHex === tipScript && outputAddress) tipOutput = { address: outputAddress, amountGrains };
+    else throw new Error('Pearlet can only speed up a transfer it created.');
+  }
+  if (!recipient) throw new Error('Pearlet can only speed up a transfer it created.');
+  if (change && change.index === 1) throw new Error('Pearlet can only speed up a transfer it created.');
+
+  const inputTotal = inputs.reduce((total, input) => total + input.amountGrains, 0);
+  const outputSum = outputs.reduce((total, output) => total + toSafeGrains(output.amount ?? 0n), 0);
+  const oldFeeGrains = inputTotal - outputSum;
+  const oldVsize = raw.vsize;
+  const outputTotal = recipient.amountGrains + (tipOutput?.amountGrains ?? 0);
+
+  // More inputs, only if change cannot pay the higher fee: confirmed, ripe, not frozen.
+  const frozen = new Set(frozenPearls);
+  const spent = new Set(inputs.map(outpointId));
+  const extras = confirmedUtxos(await getWalletUtxos(identity, signal))
+    .filter(utxo => isMature(utxo, utxo.coinbase, network) && !frozen.has(outpointId(utxo)) && !spent.has(outpointId(utxo)))
+    .sort((left, right) => left.valueGrains > right.valueGrains ? -1 : left.valueGrains < right.valueGrains ? 1
+      : outpointId(left).localeCompare(outpointId(right)));
+  const amounts = [...inputs.map(input => input.amountGrains), ...extras.map(utxo => toSafeGrains(utxo.valueGrains))];
+  const selection = selectReplacement(amounts, inputs.length, outputTotal, feeRate, oldFeeGrains, oldVsize, network, tipOutput ? 1 : 0);
+  if (!selection) throw new Error(`Your spendable ${label} balance cannot cover a higher fee for this transfer.`);
+
+  for (const extra of extras.slice(0, selection.count - inputs.length)) {
+    const parent = await getTransaction(extra.txid, signal, network);
+    const input = {
+      txid: extra.txid,
+      vout: extra.vout,
+      amountGrains: toSafeGrains(extra.valueGrains),
+      scriptHex: extra.scriptHex,
+      rawTxHex: parent.hex,
+      index: extra.index,
+    };
+    const { coinbase } = verifyPearlPrevout(input);
+    if (Math.min(extra.confirmations, parent.confirmations) < (coinbase ? coinbaseMaturity : 1)) {
+      throw new Error('The spendable coins changed. Try again.');
+    }
+    inputs.push(input);
+  }
+
+  const target = change ?? changeTarget(identity);
+  return {
+    identity,
+    address,
+    recipient: recipient.address,
+    amountGrains: recipient.amountGrains,
+    ...(tipOutput ? { tip: tipOutput, tipGrains: tipOutput.amountGrains } : {}),
+    feeGrains: selection.feeGrains,
+    changeGrains: selection.changeGrains,
+    changeIndex: target.index,
+    changeAddress: target.address,
+    inputs,
+    replaces: { txid, feeGrains: oldFeeGrains },
+  };
+}
+
+/** Before signing a replacement: the transfer it replaces is still pending and any added inputs are unspent. */
+export async function verifyReplacementStillValid(plan: SpendPlan, signal?: AbortSignal): Promise<void> {
+  const replaced = plan.replaces;
+  if (!replaced) throw new Error('This review does not replace a transfer.');
+  const { identity } = plan;
+  let pending: PearlTransaction;
+  try {
+    pending = await getTransaction(replaced.txid, signal, identity.network);
+  } catch (error) {
+    if (error instanceof PearlTransactionNotFoundError) throw new Error('The original transfer is no longer pending. Refresh Activity.');
+    throw error;
+  }
+  if (pending.confirmations > 0) throw new Error('The original transfer has already confirmed.');
+  const raw = Transaction.fromRaw(hex.decode(pending.hex), { allowUnknownOutputs: true });
+  const original = new Set(Array.from({ length: raw.inputsLength }, (_, index) => {
+    const input = raw.getInput(index);
+    return hex.encode(input.txid ?? new Uint8Array()) + ':' + input.index;
+  }));
+  const added = plan.inputs.filter(input => !original.has(outpointId(input)));
+  if (!added.length) return;
+  const available = new Set(confirmedUtxos(await getWalletUtxos(identity, signal)).map(outpointId));
+  if (added.some(input => !available.has(outpointId(input)))) {
+    throw new Error('The spendable coins changed. Create a new review before sending.');
+  }
+}
+
 export async function verifyInputsStillAvailable(plan: SpendPlan, signal?: AbortSignal): Promise<void> {
   const { identity } = plan;
   const { network } = identity;
@@ -489,11 +704,22 @@ export async function isPaymentIndexed(
   if (payment.address !== identity.address) throw new Error('This transfer belongs to another wallet.');
   try {
     const tx = await getTransaction(payment.txid, signal, identity.network);
-    if (tx.hex.toLowerCase() !== payment.hex) return false;
+    if (tx.hex.toLowerCase() !== payment.hex) return await replacedTransferConfirmed(payment, identity, signal);
     if (tx.confirmations > 0) return true;
     const utxos = await getWalletUtxos(identity, signal);
     const available = new Set(utxos.map(outpointId));
     return payment.inputIds.every(id => !available.has(id));
+  } catch (error) {
+    if (error instanceof PearlTransactionNotFoundError) return replacedTransferConfirmed(payment, identity, signal);
+    throw error;
+  }
+}
+
+/** A speed-up whose original transfer confirmed first can never confirm itself: it is settled. */
+async function replacedTransferConfirmed(payment: StoredPayment, identity: WalletIdentity, signal?: AbortSignal): Promise<boolean> {
+  if (!payment.replacesTxid) return false;
+  try {
+    return (await getTransaction(payment.replacesTxid, signal, identity.network)).confirmations > 0;
   } catch (error) {
     if (error instanceof PearlTransactionNotFoundError) return false;
     throw error;

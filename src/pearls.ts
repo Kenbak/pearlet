@@ -102,3 +102,44 @@ export function formatDifficulty(value: number | null): string {
   }
   return value.toFixed(0);
 }
+
+/** One payout to the mining address, spent or not. */
+export type Payout = { txid: string; amountGrains: number; blockTime: number | null; confirmations: number };
+
+export type PayoutSummary = {
+  last24hGrains: number;
+  last24hCount: number;
+  last7dGrains: number;
+  /** Average per day over the last 7 days, or since the first payout if that is more recent. */
+  dailyAverageGrains: number;
+  /** Days the average covers, from 1 to 7. */
+  averageDays: number;
+  recent: Payout[];
+  /** The history page was full, so older payouts in the window may be missing. */
+  truncated: boolean;
+};
+
+const daySeconds = 86_400;
+
+/** Earnings from the payout history: last 24 hours, last 7 days and a daily average. */
+export function summarizePayouts(payouts: readonly Payout[], nowSeconds: number, truncated = false, recentCount = 8): PayoutSummary {
+  const confirmed = payouts.filter(payout => payout.blockTime !== null && payout.amountGrains > 0)
+    .sort((left, right) => (right.blockTime ?? 0) - (left.blockTime ?? 0) || left.txid.localeCompare(right.txid));
+  const since = (seconds: number) => confirmed.filter(payout => (payout.blockTime ?? 0) > nowSeconds - seconds);
+  const day = since(daySeconds);
+  const week = since(7 * daySeconds);
+  const last7dGrains = week.reduce((total, payout) => total + payout.amountGrains, 0);
+  const oldest = week.length ? Math.min(...week.map(payout => payout.blockTime ?? nowSeconds)) : nowSeconds;
+  // Covered the whole week when an older payout exists or the page may have cut it off.
+  const coversWeek = confirmed.length > week.length || truncated;
+  const averageDays = coversWeek ? 7 : Math.min(7, Math.max(1, Math.ceil((nowSeconds - oldest) / daySeconds)));
+  return {
+    last24hGrains: day.reduce((total, payout) => total + payout.amountGrains, 0),
+    last24hCount: day.length,
+    last7dGrains,
+    dailyAverageGrains: Math.floor(last7dGrains / averageDays),
+    averageDays,
+    recent: [...payouts.filter(payout => payout.blockTime === null), ...confirmed].slice(0, recentCount),
+    truncated,
+  };
+}

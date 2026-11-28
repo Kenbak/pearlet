@@ -4,7 +4,8 @@ import { AppState } from 'react-native';
 import { requireDeviceAuthentication } from './device-auth';
 import { getRandomBytesAsync } from './native-entropy';
 import { openLiveFeed } from './live-feed';
-import { broadcastPearlTransaction, historyPageSize } from './pearl-indexer';
+import { broadcastPearlTransaction, getWalletAddressState, historyPageSize } from './pearl-indexer';
+import { summarizePayouts, type PayoutSummary } from './pearls';
 import { createMnemonic, openPearlWallet } from './pearl-keys';
 import { pearlNetworks, type PearlNetwork } from './pearl-network';
 import {
@@ -12,12 +13,14 @@ import {
   hasLegacyTestnetWallet,
   hasProtectedWallet,
   migrateLegacyTestnetWallet,
+  readFrozenPearls,
   readPendingPayment,
   readRecoveryPhrase,
   readWalletProfile,
   recoverWalletProfile,
   removeWalletFromDevice,
   saveBackupVerified,
+  saveFrozenPearls,
   savePendingPayment,
   saveReceiveState,
   saveWalletProfile,
@@ -36,7 +39,9 @@ import {
   loadWalletSnapshot,
   outpointId,
   preparePayment,
+  prepareSpeedUp,
   verifyInputsStillAvailable,
+  verifyReplacementStillValid,
   type PendingSend,
   type PreparedSend,
   type SendOutcome,
@@ -131,6 +136,9 @@ export function usePearlWallet(network: PearlNetwork, walletId: string = mainWal
   const [sending, setSending] = useState(false);
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
+  // Pearls the user froze: never spent automatically or with Max.
+  const [frozen, setFrozen] = useState<string[]>([]);
+  const frozenRef = useRef<string[]>([]);
   const alive = useRef(true);
   const identity = useRef<WalletIdentity | null>(null);
   const journal = useRef<StoredPayment | null>(null);
@@ -156,7 +164,10 @@ export function usePearlWallet(network: PearlNetwork, walletId: string = mainWal
 
   const attachProfile = useCallback(async (profile: WalletProfile) => {
     const payment = await readPendingPayment(walletTarget, profile.address);
+    const frozenPearls = await readFrozenPearls(walletTarget);
     if (!alive.current) return;
+    frozenRef.current = frozenPearls;
+    setFrozen(frozenPearls);
     identity.current = asIdentity(network, profile);
     updateJournal(payment);
     setSession(profile);
@@ -571,7 +582,7 @@ export function usePearlWallet(network: PearlNetwork, walletId: string = mainWal
     const controller = new AbortController();
     prepareRequest.current = controller;
     try {
-      const plan = await preparePayment(current, recipient, amount, controller.signal, speed, chosenPearls, withTip, sendAll);
+      const plan = await preparePayment(current, recipient, amount, controller.signal, speed, chosenPearls, withTip, sendAll, frozenRef.current);
       if (controller.signal.aborted || !alive.current || journal.current || inSend.current
         || AppState.currentState !== 'active') {
         throw new Error('Open a new send review.');
@@ -587,6 +598,61 @@ export function usePearlWallet(network: PearlNetwork, walletId: string = mainWal
     } finally {
       if (prepareRequest.current === controller) prepareRequest.current = null;
     }
+  }
+
+  /** Review a faster replacement for a pending transfer this wallet sent. */
+  async function prepareFaster(txid: string): Promise<PreparedSend> {
+    const current = identity.current;
+    if (!current || journal.current || inSend.current) throw new Error('Wait for the pending transfer to sync.');
+    review.current = null;
+    prepareRequest.current?.abort();
+    const controller = new AbortController();
+    prepareRequest.current = controller;
+    try {
+      const plan = await prepareSpeedUp(current, txid, controller.signal, frozenRef.current);
+      if (controller.signal.aborted || !alive.current || journal.current || inSend.current
+        || AppState.currentState !== 'active') {
+        throw new Error('Open the transfer again to speed it up.');
+      }
+      const display = Object.freeze({
+        recipient: plan.recipient,
+        amountGrains: plan.amountGrains,
+        feeGrains: plan.feeGrains,
+        ...(plan.tip ? { tipGrains: plan.tip.amountGrains } : {}),
+        ...(plan.replaces ? { replaces: plan.replaces } : {}),
+      });
+      review.current = { display, plan };
+      return display;
+    } finally {
+      if (prepareRequest.current === controller) prepareRequest.current = null;
+    }
+  }
+
+  /** Freeze or unfreeze one pearl (an outpoint id). */
+  async function toggleFreeze(id: string) {
+    const current = frozenRef.current;
+    const next = current.includes(id) ? current.filter(item => item !== id) : [...current, id].slice(-1000);
+    frozenRef.current = next;
+    setFrozen(next);
+    review.current = null;
+    await saveFrozenPearls(walletTarget, next);
+  }
+
+  /** Mining earnings from the payout address's full history, spent payouts included. */
+  async function loadPayouts(signal?: AbortSignal): Promise<PayoutSummary | null> {
+    const current = identity.current;
+    if (!current?.miningAddress || network !== 'mainnet') return null;
+    const limit = 1000;
+    const state = await getWalletAddressState(network, [current.miningAddress], signal, limit);
+    const payouts = state.activity
+      .filter(item => item.kind === 'receive')
+      .map(item => ({
+        txid: item.txid,
+        amountGrains: Number(item.amountGrains),
+        blockTime: item.blockTime,
+        confirmations: item.confirmations,
+      }));
+    return summarizePayouts(payouts, Math.floor(Date.now() / 1000), state.activity.length >= limit);
   }
 
   async function submit(payment: StoredPayment, retry: boolean): Promise<SendOutcome> {
@@ -627,7 +693,8 @@ export function usePearlWallet(network: PearlNetwork, walletId: string = mainWal
 
     try {
       const { plan } = current;
-      await verifyInputsStillAvailable(plan);
+      const verify = plan.replaces ? verifyReplacementStillValid : verifyInputsStillAvailable;
+      await verify(plan);
       const entropy = await getRandomBytesAsync(32);
       let signed;
       try {
@@ -645,14 +712,16 @@ export function usePearlWallet(network: PearlNetwork, walletId: string = mainWal
       } finally {
         entropy.fill(0);
       }
-      await verifyInputsStillAvailable(plan);
+      await verify(plan);
       if (!alive.current || AppState.currentState !== 'active') {
         throw new Error('Return to Pearlet and open a new send review.');
       }
 
       // Track the change address before anything is relayed, and move the
       // receive address past it so the two are never the same.
-      const freshChange = plan.changeGrains > 0 && plan.changeIndex >= firstFreshIndex;
+      // A speed-up may keep the change address the original transfer already used.
+      const tracked = Boolean(plan.replaces) && plan.changeIndex <= (identity.current?.receiveIndex ?? 0);
+      const freshChange = plan.changeGrains > 0 && plan.changeIndex >= firstFreshIndex && !tracked;
       if (freshChange) {
         const latest = identity.current;
         if (!latest || latest.address !== plan.identity.address || (latest.receiveIndex ?? 0) >= plan.changeIndex) {
@@ -666,10 +735,11 @@ export function usePearlWallet(network: PearlNetwork, walletId: string = mainWal
       const payment: StoredPayment = {
         ...display,
         address: plan.identity.address,
-        ...(freshChange ? { changeAddress: plan.changeAddress } : {}),
+        ...(plan.changeGrains > 0 && plan.changeAddress !== plan.identity.address ? { changeAddress: plan.changeAddress } : {}),
         txid: signed.txid,
         hex: signed.hex,
         inputIds: plan.inputs.map(outpointId),
+        ...(plan.replaces ? { replacesTxid: plan.replaces.txid } : {}),
       };
       await savePendingPayment(walletTarget, payment);
       saved = payment;
@@ -716,6 +786,7 @@ export function usePearlWallet(network: PearlNetwork, walletId: string = mainWal
   return {
     session, loading, setupError, setupRecovery, setupBusy, snapshot, syncing, syncError,
     sending, pending, pendingNotice, load, openSavedWallet, refresh,
+    frozen, toggleFreeze, prepareFaster, loadPayouts,
     createWallet, backupQuiz, removeWallet, previewRestore, restore, showBackup, verifyBackup, prepare, send, retryPending,
     watchWallet, newReceiveAddress, rotateReceiveAddress, ensureWatchKey, showMoreActivity, activityLimit: shownActivity,
     receiveAddress: session ? currentReceiveAddress(asIdentity(network, session)) : null,

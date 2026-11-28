@@ -400,6 +400,7 @@ export function removeWalletFromDevice(target: WalletTarget, address: string): P
       throw new Error('The wallet profile could not be removed. Try again.');
     }
     await journalStorage[network].removeItem(journalKeyFor(target));
+    await journalStorage[network].removeItem(frozenKeyFor(target));
   }));
 }
 
@@ -471,6 +472,7 @@ function parsePendingPayment(raw: string, network: PearlNetwork): StoredPayment 
       ...(payment.changeAddress ? { changeAddress: payment.changeAddress } : {}),
       hex: payment.hex,
       inputIds: payment.inputIds,
+      ...(typeof payment.replacesTxid === 'string' && txidPattern.test(payment.replacesTxid) ? { replacesTxid: payment.replacesTxid } : {}),
     };
   } catch {
     throw new Error('The local transaction journal could not be read.');
@@ -514,6 +516,24 @@ export function clearPendingPayment(target: WalletTarget, txid: string): Promise
     }
     await storage.removeItem(journalKeyFor(target));
   });
+}
+
+const frozenKeyFor = (target: WalletTarget) => 'frozen.v1.' + walletRef(target).id;
+const outpointPattern = /^[0-9a-f]{64}:[0-9]{1,10}$/;
+
+/** Pearls (outpoints) the user froze in this wallet. Never spent until unfrozen. */
+export async function readFrozenPearls(target: WalletTarget): Promise<string[]> {
+  try {
+    const value: unknown = JSON.parse(await journalStorage[networkOf(target)].getItem(frozenKeyFor(target)) ?? '[]');
+    return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && outpointPattern.test(id)).slice(0, 1000) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveFrozenPearls(target: WalletTarget, ids: readonly string[]): Promise<void> {
+  const storage = journalStorage[networkOf(target)];
+  return ids.length ? storage.setItem(frozenKeyFor(target), JSON.stringify(ids)) : storage.removeItem(frozenKeyFor(target));
 }
 
 const walletListKey = (network: PearlNetwork) => 'wallets.v1.' + network;
@@ -581,6 +601,8 @@ export function eraseAllWallets(): Promise<void> {
     }
     await resetGenericPassword(legacyTestnetService);
     if ((await walletServices()).length) throw new Error('Some wallets could not be erased. Try again.');
+    // The Pearlet PIN and its decoy wallet list go with the wallets, and only once they are gone.
+    await resetGenericPassword({ service: 'pearlet.lock.v1', cloudSync: false });
     await Promise.all([journalStorage.mainnet.clear(), journalStorage.testnet2.clear()]);
     for (const network of ['mainnet', 'testnet2'] as const) {
       await settings.removeItem(walletListKey(network));

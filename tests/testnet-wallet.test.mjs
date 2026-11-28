@@ -94,3 +94,54 @@ test('change goes to the address after the newest one issued', () => {
     wallet.close();
   }
 });
+
+test('a speed-up pays a strictly higher rate and covers its own relay fee on top of the old fee', async () => {
+  const { replacementFee, selectReplacement } = await import('../src/testnet-wallet.ts');
+  const vsize = estimatePaymentVsize(1, true);
+  // Rate target far above the old fee: the target wins.
+  assert.equal(replacementFee(vsize, 20, 154, vsize), 20 * vsize);
+  // Rate target at the old rate: needs old fee plus 1 grain per vbyte.
+  assert.equal(replacementFee(vsize, 1, vsize, vsize), 2 * vsize);
+  // Integer per-kvB comparison must end strictly higher.
+  const fee = replacementFee(150, 1, 1000, 100);
+  assert.ok(Math.floor(fee * 1000 / 150) > Math.floor(1000 * 1000 / 100));
+  assert.ok(fee >= 1000 + 150);
+
+  // Change absorbs the higher fee: the same single input, smaller change.
+  const oldFee = vsize;
+  const change = selectReplacement([1_000_000], 1, 500_000, 5, oldFee, vsize);
+  assert.deepEqual(change, { count: 1, feeGrains: 5 * vsize, changeGrains: 1_000_000 - 500_000 - 5 * vsize });
+
+  // No room in the original input: add the next one.
+  const tight = 500_000 + estimatePaymentVsize(1, false);
+  const more = selectReplacement([tight, 100_000], 1, 500_000, 5, estimatePaymentVsize(1, false), estimatePaymentVsize(1, false));
+  assert.equal(more.count, 2);
+  assert.equal(more.changeGrains, tight + 100_000 - 500_000 - more.feeGrains);
+
+  // Nothing else to add: no replacement.
+  assert.equal(selectReplacement([tight], 1, 500_000, 5, estimatePaymentVsize(1, false), estimatePaymentVsize(1, false)), null);
+});
+
+test('mining earnings count every payout by block time, with a daily average over what the history covers', async () => {
+  const { summarizePayouts } = await import('../src/pearls.ts');
+  const now = 1_800_000_000;
+  const hour = 3600;
+  const payout = (txid, amountGrains, ago) => ({ txid, amountGrains, blockTime: ago === null ? null : now - ago, confirmations: ago === null ? 0 : 5 });
+  const twoDays = summarizePayouts([
+    payout('a', 100, 2 * hour),
+    payout('b', 300, 30 * hour),
+    payout('c', 50, null),
+  ], now);
+  assert.equal(twoDays.last24hGrains, 100);
+  assert.equal(twoDays.last24hCount, 1);
+  assert.equal(twoDays.last7dGrains, 400);
+  assert.equal(twoDays.averageDays, 2);
+  assert.equal(twoDays.dailyAverageGrains, 200);
+  assert.deepEqual(twoDays.recent.map(item => item.txid), ['c', 'a', 'b']);
+
+  // An older payout means the whole week is covered.
+  const week = summarizePayouts([payout('a', 700, hour), payout('old', 999, 9 * 24 * hour)], now);
+  assert.equal(week.averageDays, 7);
+  assert.equal(week.dailyAverageGrains, 100);
+  assert.equal(summarizePayouts([], now).dailyAverageGrains, 0);
+});

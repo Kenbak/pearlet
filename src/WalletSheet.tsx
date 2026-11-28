@@ -42,6 +42,9 @@ import { canCopyRecoveryPhrase, copySensitive, sensitiveClipboardSeconds } from 
 import { captureNotice, useScreenGuard } from './screen-guard';
 import { appVersion, privacyPolicyUrl, sourceCodeUrl } from './app-info';
 import { requireDeviceAuthentication } from './device-auth';
+import { useLockSession } from './AppLock';
+import { isWeakPin } from './lock-core';
+import PinPad from './PinPad';
 import { usePreferences } from './preferences';
 import type { BackupQuizQuestion } from './wallet-backup';
 import { buildPaymentUri, grainsToDecimal, parsePaymentRequest, type PaymentRequest } from './payment-uri';
@@ -50,7 +53,7 @@ import { maxWalletName, type WalletEntry } from './wallets-core';
 import { supportAddress, supportTipBasisPoints, supportTipGrains } from './support';
 import { quickContacts, searchContacts } from './contacts-core';
 import { parseSendAmount, type FeeSpeed } from './testnet-wallet';
-import { formatDifficulty, ripeness, type MiningSummary, type WalletPearl } from './pearls';
+import { formatDifficulty, ripeness, type MiningSummary, type PayoutSummary, type WalletPearl } from './pearls';
 
 export type WalletSheetContent =
   | { kind: 'send'; request?: PaymentRequest }
@@ -79,6 +82,12 @@ type WalletSheetProps = {
   networkReady: boolean;
   pending: PendingSend | null;
   pearls: readonly WalletPearl[];
+  /** Pearls the user froze; never spent until unfrozen. */
+  frozenPearls: readonly string[];
+  onToggleFreeze: (id: string) => Promise<void>;
+  /** Review a faster replacement for a pending send. */
+  onPrepareSpeedUp: (txid: string) => Promise<PreparedSend>;
+  onLoadPayouts: () => Promise<PayoutSummary | null>;
   mining: MiningSummary | null;
   onClose: () => void;
   onPrepareSend: (recipient: string, amount: string, speed?: FeeSpeed, chosenPearls?: readonly string[], withTip?: boolean, sendAll?: boolean) => Promise<PreparedSend>;
@@ -125,6 +134,10 @@ export default function WalletSheet({
   networkReady,
   pending,
   pearls,
+  frozenPearls,
+  onToggleFreeze,
+  onPrepareSpeedUp,
+  onLoadPayouts,
   mining,
   onClose,
   onPrepareSend,
@@ -148,7 +161,7 @@ export default function WalletSheet({
   const insets = useSafeAreaInsets();
   const broadcastLock = useRef(false);
   const [broadcasting, setBroadcasting] = useState(false);
-  const [detail, setDetail] = useState<'backup' | 'mining' | 'payout' | 'remove' | 'wallets' | 'contacts' | null>(null);
+  const [detail, setDetail] = useState<'backup' | 'mining' | 'payout' | 'remove' | 'wallets' | 'contacts' | 'pin' | null>(null);
   const onBack = () => setDetail(null);
   const reduceMotion = useReduceMotion();
   const { height: screenHeight } = useWindowDimensions();
@@ -267,6 +280,8 @@ export default function WalletSheet({
                 networkReady={networkReady}
                 pending={pending}
                 pearls={pearls}
+                frozenPearls={frozenPearls}
+                onToggleFreeze={onToggleFreeze}
                 onClose={requestClose}
                 onPrepareSend={onPrepareSend}
                 onSend={onSend}
@@ -279,6 +294,7 @@ export default function WalletSheet({
             {(content.kind === 'mining' && detail === null) || (content.kind === 'receive' && detail === 'mining') ? (
               <MiningContent
                 mining={mining}
+                onLoadPayouts={onLoadPayouts}
                 onShowAddress={miningAddress ? () => setDetail('payout') : undefined}
                 onBack={content.kind === 'receive' ? onBack : undefined}
               />
@@ -329,11 +345,15 @@ export default function WalletSheet({
                 walletCount={wallets.length}
                 onOpenWallets={() => setDetail('wallets')}
                 onOpenContacts={() => setDetail('contacts')}
+                onOpenPin={() => setDetail('pin')}
                 onSupport={onSupport}
               />
             ) : null}
             {content.kind === 'settings' && detail === 'contacts' ? (
               <ContactsContent network={network} onBack={onBack} />
+            ) : null}
+            {content.kind === 'settings' && detail === 'pin' ? (
+              <PinSettingsContent network={network} wallets={wallets} onBack={onBack} />
             ) : null}
             {content.kind === 'settings' && detail === 'remove' && address ? (
               <RemoveWalletContent
@@ -358,7 +378,17 @@ export default function WalletSheet({
                 onDone={content.kind === 'receive' ? onBack : requestClose}
               />
             ) : null}
-            {content.kind === 'activity' && <ActivityContent network={network} activity={content.activity} />}
+            {content.kind === 'activity' && (
+              <ActivityContent
+                network={network}
+                activity={content.activity}
+                canSpeedUp={!watchOnly && !pending && networkReady}
+                onPrepareSpeedUp={onPrepareSpeedUp}
+                onSend={onSend}
+                onBroadcastChange={setBroadcastInProgress}
+                onClose={requestClose}
+              />
+            )}
             </Rise>
           </ScrollView>
         </Animated.View>
@@ -634,11 +664,13 @@ function SendContent({
   networkReady,
   pending,
   pearls,
+  frozenPearls,
+  onToggleFreeze,
   onClose,
   onPrepareSend,
   onSend,
   onBroadcastChange,
-}: Pick<WalletSheetProps, 'network' | 'balanceGrains' | 'spendableGrains' | 'networkReady' | 'pending' | 'pearls' | 'onClose' | 'onPrepareSend' | 'onSend'> & {
+}: Pick<WalletSheetProps, 'network' | 'balanceGrains' | 'spendableGrains' | 'networkReady' | 'pending' | 'pearls' | 'frozenPearls' | 'onToggleFreeze' | 'onClose' | 'onPrepareSend' | 'onSend'> & {
   onBroadcastChange: (inProgress: boolean) => void;
   initialRequest?: PaymentRequest;
 }) {
@@ -655,6 +687,11 @@ function SendContent({
   // null spends automatically; otherwise only these outpoints.
   const [chosenPearls, setChosenPearls] = useState<string[] | null>(null);
   const spendablePearls = pearls.filter((pearl) => pearl.blocksToRipe === 0);
+  const frozenSet = new Set(frozenPearls);
+  const frozenHere = spendablePearls.filter((pearl) => frozenSet.has(pearl.id));
+  const frozenGrains = frozenHere.reduce((total, pearl) => total + pearl.valueGrains, 0);
+  // Spendable without the frozen pearls: what Max and automatic selection can use.
+  const availableGrains = spendableGrains === null ? null : Math.max(0, spendableGrains - frozenGrains);
   const chosenGrains = chosenPearls
     ? spendablePearls.filter((pearl) => chosenPearls.includes(pearl.id)).reduce((total, pearl) => total + pearl.valueGrains, 0)
     : 0;
@@ -705,13 +742,21 @@ function SendContent({
   const networkName = 'Pearl ' + label;
   const addressPrefix = hrp + '1';
   const currency = network === 'testnet2' ? 'testnet PRL' : 'PRL';
-  const canPrepare = networkReady && spendableGrains !== null && spendableGrains > 0;
-  const maxGrains = chosenPearls ? chosenGrains : spendableGrains;
-  const balanceHint = spendableGrains === null
+  const canPrepare = networkReady && availableGrains !== null && availableGrains > 0;
+  const maxGrains = chosenPearls ? chosenGrains : availableGrains;
+  const frozenNote = frozenHere.length ? ` · ${formatPrl(frozenGrains)} frozen` : '';
+  const balanceHint = availableGrains === null
     ? 'Spendable balance unavailable'
     : sendAll
       ? 'Sending everything. The network fee comes out of this amount.'
-      : `${formatPrl(spendableGrains)} PRL available`;
+      : `${formatPrl(availableGrains)} PRL available${frozenNote}`;
+
+  function toggleFreeze(id: string) {
+    haptic('selection');
+    setSendAll(false);
+    if (chosenPearls?.includes(id)) setChosenPearls(chosenPearls.filter((item) => item !== id));
+    void onToggleFreeze(id).catch(() => setError('Could not save the frozen pearls.'));
+  }
 
   function fillMax() {
     if (!maxGrains) return;
@@ -727,6 +772,8 @@ function SendContent({
     unavailableMessage = balanceGrains !== null && balanceGrains > 0
       ? 'Wait for your incoming ' + currency + ' to become spendable.'
       : 'Receive ' + currency + ' to make your first transfer.';
+  } else if (availableGrains === 0 && frozenHere.length) {
+    unavailableMessage = 'All your pearls are frozen. Unfreeze one under Pearls to send.';
   }
 
   function tipHint() {
@@ -750,9 +797,9 @@ function SendContent({
     Keyboard.dismiss();
     // Typing the whole spendable balance means "send everything": the fee comes out of it.
     let everything = sendAll;
-    if (!everything && !chosenPearls && spendableGrains) {
+    if (!everything && !chosenPearls && availableGrains) {
       try {
-        everything = parseSendAmount(amount) === spendableGrains;
+        everything = parseSendAmount(amount) === availableGrains;
       } catch {
         everything = false;
       }
@@ -1076,7 +1123,7 @@ function SendContent({
           })}
         </View>
       </View>
-      {spendablePearls.length > 1 ? (
+      {spendablePearls.length > 1 || frozenHere.length ? (
         <View style={styles.field}>
           <View style={styles.fieldHeader}>
             <Text style={styles.fieldLabel}>Pearls</Text>
@@ -1098,38 +1145,59 @@ function SendContent({
             <View style={styles.pearlList}>
               {spendablePearls.map((pearl) => {
                 const selected = chosenPearls.includes(pearl.id);
+                const isFrozen = frozenSet.has(pearl.id);
+                const label = formatPrl(pearl.valueGrains) + ' PRL' + (pearl.chain === 1 ? ', mining payout' : '');
                 return (
-                  <PressScale
-                    key={pearl.id}
-                    accessibilityRole="checkbox"
-                    accessibilityState={{ checked: selected, disabled: Boolean(working) }}
-                    accessibilityLabel={formatPrl(pearl.valueGrains) + ' PRL' + (pearl.chain === 1 ? ', mining payout' : '')}
-                    disabled={Boolean(working)}
-                    feedback="selection"
-                    scaleTo={0.98}
-                    onPress={() => {
-                      setSendAll(false);
-                      setChosenPearls(selected
-                        ? chosenPearls.filter((id) => id !== pearl.id)
-                        : [...chosenPearls, pearl.id]);
-                    }}
-                    style={[styles.pearlChoice, selected && styles.speedOptionSelected]}
-                  >
-                    <Image source={pearlArt} style={[styles.pearlDot, !selected && styles.pearlDotIdle]} />
-                    <Text style={styles.pearlAmount}>{formatPrl(pearl.valueGrains)} PRL</Text>
-                    <Text style={styles.pearlMeta}>{pearl.chain === 1 ? 'Mining' : pearl.confirmations.toLocaleString('en-US') + ' conf.'}</Text>
-                    <Feather name={selected ? 'check-circle' : 'circle'} size={18} color={selected ? accent : palette.faint} strokeWidth={1.8} />
-                  </PressScale>
+                  <View key={pearl.id} style={styles.pearlChoiceRow}>
+                    <PressScale
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: selected, disabled: Boolean(working) || isFrozen }}
+                      accessibilityLabel={label + (isFrozen ? ', frozen' : '')}
+                      disabled={Boolean(working) || isFrozen}
+                      feedback="selection"
+                      scaleTo={0.98}
+                      onPress={() => {
+                        setSendAll(false);
+                        setChosenPearls(selected
+                          ? chosenPearls.filter((id) => id !== pearl.id)
+                          : [...chosenPearls, pearl.id]);
+                      }}
+                      pressableStyle={styles.pearlChoiceTarget}
+                      style={[styles.pearlChoice, selected && styles.speedOptionSelected, isFrozen && styles.pearlChoiceFrozen]}
+                    >
+                      <Image source={pearlArt} style={[styles.pearlDot, (!selected || isFrozen) && styles.pearlDotIdle]} />
+                      <Text style={styles.pearlAmount}>{formatPrl(pearl.valueGrains)} PRL</Text>
+                      <Text style={styles.pearlMeta}>{isFrozen ? 'Frozen' : pearl.chain === 1 ? 'Mining' : pearl.confirmations.toLocaleString('en-US') + ' conf.'}</Text>
+                      {isFrozen ? null : (
+                        <Feather name={selected ? 'check-circle' : 'circle'} size={18} color={selected ? accent : palette.faint} strokeWidth={1.8} />
+                      )}
+                    </PressScale>
+                    <PressScale
+                      accessibilityRole="button"
+                      accessibilityLabel={(isFrozen ? 'Unfreeze ' : 'Freeze ') + label}
+                      disabled={Boolean(working)}
+                      feedback={null}
+                      hitSlop={6}
+                      onPress={() => toggleFreeze(pearl.id)}
+                      style={[styles.freezeButton, isFrozen && styles.freezeButtonOn]}
+                    >
+                      <Feather name={isFrozen ? 'lock' : 'lock-open'} size={16} color={isFrozen ? accent : palette.faint} strokeWidth={2} />
+                    </PressScale>
+                  </View>
                 );
               })}
               <Text style={styles.hint}>
                 {chosenPearls.length
                   ? (chosenPearls.length === 1 ? '1 pearl' : chosenPearls.length + ' pearls') + ' · ' + formatPrl(chosenGrains) + ' PRL. Only these are spent.'
-                  : 'Tap the pearls to spend. The fee comes from them too.'}
+                  : 'Tap the pearls to spend. The fee comes from them too. Lock a pearl to freeze it.'}
               </Text>
             </View>
           ) : (
-            <Text style={styles.hint}>Automatic uses the fewest pearls.</Text>
+            <Text style={styles.hint}>
+              {frozenHere.length
+                ? 'Automatic uses the fewest pearls and skips ' + (frozenHere.length === 1 ? 'the frozen one.' : 'the ' + frozenHere.length + ' frozen ones.')
+                : 'Automatic uses the fewest pearls. Choose to freeze one.'}
+            </Text>
           )}
         </View>
       ) : null}
@@ -1501,14 +1569,31 @@ function RipeningRow({ pearl, hidden }: { pearl: WalletPearl; hidden: boolean })
   );
 }
 
-function MiningContent({ mining, onShowAddress, onBack }: {
+function MiningContent({ mining, onLoadPayouts, onShowAddress, onBack }: {
   mining: MiningSummary | null;
+  onLoadPayouts: () => Promise<PayoutSummary | null>;
   onShowAddress?: () => void;
   onBack?: () => void;
 }) {
   const { preferences } = usePreferences();
   const hidden = preferences.hideBalance;
   const amount = (grains: number) => hidden ? '••••' : formatPrl(grains) + ' PRL';
+  const [earnings, setEarnings] = useState<PayoutSummary | null>(null);
+  const [earningsState, setEarningsState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const loadPayouts = useRef(onLoadPayouts);
+  useEffect(() => {
+    let alive = true;
+    loadPayouts.current().then((summary) => {
+      if (!alive) return;
+      setEarnings(summary);
+      setEarningsState('ready');
+    }).catch(() => {
+      if (alive) setEarningsState('failed');
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
   return (
     <>
       <SheetHeading icon="cpu" title="Mining" description="Mined PRL ripens for 100 blocks before you can spend it." />
@@ -1517,10 +1602,43 @@ function MiningContent({ mining, onShowAddress, onBack }: {
           <View style={styles.reviewList}>
             <ReviewRow label="Ripening" value={amount(mining.ripeningGrains)} />
             <ReviewRow label="Ready on payout address" value={amount(mining.ripeGrains)} />
-            <ReviewRow
-              label={'Payouts, last ' + mining.windowBlocks.toLocaleString('en-US') + ' blocks'}
-              value={amount(mining.recentGrains) + (mining.recentCount ? ' · ' + mining.recentCount : '')}
-            />
+          </View>
+          <View style={styles.settingsSection}>
+            <Text accessibilityRole="header" style={styles.settingsSectionTitle}>Earnings</Text>
+            {earnings ? (
+              <>
+                <View style={styles.reviewList}>
+                  <ReviewRow
+                    label="Last 24 hours"
+                    value={amount(earnings.last24hGrains) + (earnings.last24hCount ? ' · ' + earnings.last24hCount : '')}
+                  />
+                  <ReviewRow
+                    label={earnings.averageDays === 7 ? 'Daily average, 7 days' : 'Daily average, ' + earnings.averageDays + (earnings.averageDays === 1 ? ' day' : ' days')}
+                    value={(earnings.truncated ? 'at least ' : 'about ') + amount(Math.round(earnings.dailyAverageGrains / 1_000_000) * 1_000_000)}
+                  />
+                  <ReviewRow label="Last 7 days" value={(earnings.truncated ? 'at least ' : '') + amount(earnings.last7dGrains)} />
+                </View>
+                {earnings.recent.length ? (
+                  <View style={styles.pearlList}>
+                    {earnings.recent.map((payout) => (
+                      <View key={payout.txid} style={styles.payoutRow}>
+                        <Text style={styles.pearlMeta}>
+                          {payout.blockTime ? new Date(payout.blockTime * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Unconfirmed'}
+                        </Text>
+                        <Text style={styles.payoutAmount}>+{amount(payout.amountGrains)}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : (
+                  <Text style={styles.hint}>No payouts yet. Point your miner or pool at your payout address.</Text>
+                )}
+              </>
+            ) : (
+              <Text style={styles.hint}>
+                {earningsState === 'failed' ? 'Earnings are unavailable right now.'
+                  : earningsState === 'ready' ? 'Earnings appear for a wallet with a mining payout address.' : 'Loading earnings…'}
+              </Text>
+            )}
           </View>
           <View style={styles.settingsSection}>
             <Text accessibilityRole="header" style={styles.settingsSectionTitle}>Ripening pearls</Text>
@@ -1539,7 +1657,7 @@ function MiningContent({ mining, onShowAddress, onBack }: {
               <ReviewRow label="Difficulty" value={formatDifficulty(mining.difficulty)} />
             </View>
           </View>
-          <Text style={styles.centerHint}>Totals count payouts this wallet has not spent yet.</Text>
+          <Text style={styles.centerHint}>Earnings count every payout to your payout address, spent or not.</Text>
         </>
       ) : (
         <Text style={styles.centerHint}>Mining details appear once Pearl Mainnet syncs.</Text>
@@ -1923,7 +2041,7 @@ function SettingsSwitch({ title, hint, value, onChange, disabled = false }: {
 
 function SettingsContent({
   network, address, watchOnly, onWatchKey, backupVerified, pending, onSwitchNetwork, onOpenBackup, onOpenRemove,
-  walletName, walletCount, onOpenWallets, onSupport, onOpenContacts,
+  walletName, walletCount, onOpenWallets, onSupport, onOpenContacts, onOpenPin,
 }: Pick<
   WalletSheetProps, 'network' | 'address' | 'watchOnly' | 'onWatchKey' | 'backupVerified' | 'pending' | 'onSwitchNetwork'
 > & {
@@ -1934,8 +2052,10 @@ function SettingsContent({
   onOpenWallets: () => void;
   onSupport?: () => void;
   onOpenContacts: () => void;
+  onOpenPin: () => void;
 }) {
   const { contacts: savedContacts } = useContacts(network);
+  const lock = useLockSession();
   const [watchKeyCopied, setWatchKeyCopied] = useState(false);
   async function copyWatchKey() {
     setError('');
@@ -2061,9 +2181,18 @@ function SettingsContent({
         <SettingsGroup>
           <SettingsSwitch
             title="App lock"
-            hint={`${Platform.OS === 'ios' ? 'Face ID or passcode' : 'Fingerprint or screen lock'} when you return. All wallets.`}
-            value={preferences.appLock}
+            hint={lock.pinEnabled
+              ? 'Always on while a Pearlet PIN is set.'
+              : `${Platform.OS === 'ios' ? 'Face ID or passcode' : 'Fingerprint or screen lock'} when you return. All wallets.`}
+            value={preferences.appLock || lock.pinEnabled}
+            disabled={lock.pinEnabled}
             onChange={(next) => void setAppLock(next)}
+          />
+          <SettingsRow
+            title="Pearlet PIN"
+            hint={lock.pinEnabled ? 'On. Unlocks Pearlet instead of ' + (Platform.OS === 'ios' ? 'Face ID.' : 'your screen lock.') : 'Unlock with a PIN, and set a decoy PIN.'}
+            onPress={onOpenPin}
+            disabled={switching}
           />
           <SettingsSwitch
             title="Hide balance"
@@ -2512,11 +2641,282 @@ function SwapContent({ onClose }: { onClose: () => void }) {
   );
 }
 
-function ActivityContent({ network, activity }: { network: PearlNetwork; activity: WalletActivity }) {
+type PinStep =
+  | { kind: 'menu' }
+  | { kind: 'enter'; target: 'pin' | 'decoy'; first?: string }
+  | { kind: 'verify'; action: 'off' };
+
+/**
+ * Pearlet PIN and decoy PIN. After the decoy PIN, this screen only changes
+ * that PIN, and says nothing about other wallets.
+ */
+function PinSettingsContent({ network, wallets, onBack }: {
+  network: PearlNetwork;
+  wallets: readonly WalletEntry[];
+  onBack: () => void;
+}) {
+  const lock = useLockSession();
+  const [step, setStep] = useState<PinStep>({ kind: 'menu' });
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const full = lock.mode === 'full';
+  const decoyIds = lock.decoyWallets[network];
+
+  async function run(action: () => Promise<void>, done: string) {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+      haptic('success');
+      setNotice(done);
+      setStep({ kind: 'menu' });
+    } catch (failure) {
+      haptic('error');
+      setError(failure instanceof Error ? failure.message : 'Could not save the PIN.');
+      setAttempt((value) => value + 1);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function enter(pin: string) {
+    if (step.kind === 'verify') {
+      setBusy(true);
+      void lock.checkPin(pin).then(async (correct) => {
+        if (!correct) {
+          haptic('error');
+          setError('Wrong PIN.');
+          setAttempt((value) => value + 1);
+          setBusy(false);
+          return;
+        }
+        setBusy(false);
+        await run(lock.disablePin, 'PIN turned off.');
+      });
+      return;
+    }
+    if (step.kind !== 'enter') return;
+    if (!step.first) {
+      if (isWeakPin(pin)) {
+        haptic('error');
+        setError('Too easy to guess. Choose another PIN.');
+        setAttempt((value) => value + 1);
+        return;
+      }
+      setError('');
+      setStep({ ...step, first: pin });
+      return;
+    }
+    if (pin !== step.first) {
+      haptic('error');
+      setError('The PINs did not match. Start again.');
+      setStep({ kind: 'enter', target: step.target });
+      setAttempt((value) => value + 1);
+      return;
+    }
+    if (step.target === 'decoy') void run(() => lock.setDecoyPin(pin), 'Decoy PIN saved.');
+    else void run(() => lock.setPin(pin), lock.pinEnabled ? 'PIN changed.' : 'PIN set. Pearlet asks for it when you open it.');
+  }
+
+  if (step.kind !== 'menu') {
+    const decoyStep = step.kind === 'enter' && step.target === 'decoy';
+    const title = step.kind === 'verify' ? 'Enter your PIN'
+      : step.first ? 'Enter it again'
+        : decoyStep ? 'New decoy PIN' : lock.pinEnabled ? 'New PIN' : 'Choose a PIN';
+    const hint = step.kind === 'verify' ? 'To turn the PIN off.'
+      : step.first ? 'To confirm.'
+        : decoyStep ? 'It opens only your decoy wallets. Make it different from your PIN.' : '6 digits. You will need it every time you open Pearlet.';
+    return (
+      <>
+        <PinPad title={title} hint={hint} error={error} busy={busy} onComplete={enter} resetKey={attempt} />
+        <SecondaryButton label="Cancel" disabled={busy} onPress={() => {
+          setError('');
+          setStep({ kind: 'menu' });
+        }} />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <SheetHeading icon="lock" title="Pearlet PIN" description={full && !lock.pinEnabled
+        ? 'Unlock Pearlet with a 6-digit PIN. Sending and your recovery phrase still need device authentication.'
+        : 'Pearlet asks for your PIN every time you open it.'} />
+      {notice ? <Text accessibilityLiveRegion="polite" style={styles.centerHint}>{notice}</Text> : null}
+      {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+      {!lock.pinEnabled ? (
+        <SheetButton label="Set a PIN" icon="lock" onPress={() => setStep({ kind: 'enter', target: 'pin' })} />
+      ) : (
+        <>
+          <View style={styles.settingsSection}>
+            <SettingsGroup>
+              <SettingsRow title="Change PIN" onPress={() => setStep({ kind: 'enter', target: 'pin' })} disabled={busy} />
+            </SettingsGroup>
+          </View>
+          {full ? (
+            <>
+              <View style={styles.settingsSection}>
+                <Text accessibilityRole="header" style={styles.settingsSectionTitle}>Decoy PIN</Text>
+                <Text style={styles.hint}>
+                  If someone forces you to unlock Pearlet, enter the decoy PIN instead. It opens only the wallets you turn on below. Your other wallets stay hidden.
+                </Text>
+                <SettingsGroup>
+                  <SettingsRow
+                    title={lock.hasDecoy ? 'Change decoy PIN' : 'Set a decoy PIN'}
+                    onPress={() => setStep({ kind: 'enter', target: 'decoy' })}
+                    disabled={busy}
+                  />
+                  {lock.hasDecoy ? (
+                    <SettingsRow
+                      title="Remove decoy PIN"
+                      danger
+                      onPress={() => void run(() => lock.setDecoyPin(null), 'Decoy PIN removed.')}
+                      disabled={busy}
+                    />
+                  ) : null}
+                </SettingsGroup>
+              </View>
+              {lock.hasDecoy ? (
+                <View style={styles.settingsSection}>
+                  <Text accessibilityRole="header" style={styles.settingsSectionTitle}>Opens with the decoy PIN</Text>
+                  <SettingsGroup>
+                    {wallets.map((entry) => (
+                      <SettingsSwitch
+                        key={entry.id}
+                        title={entry.name}
+                        hint={entry.watchOnly ? 'Watch-only' : undefined}
+                        value={decoyIds.includes(entry.id)}
+                        disabled={busy}
+                        onChange={(next) => void lock.setDecoyWallet(network, entry.id, next).catch(() => setError('Could not save this choice.'))}
+                      />
+                    ))}
+                  </SettingsGroup>
+                  <Text style={styles.hint}>
+                    {decoyIds.length
+                      ? 'Keep a small amount in a decoy wallet so it looks used.'
+                      : 'No wallet opens with the decoy PIN yet. It would show an empty Pearlet on Pearl ' + pearlNetworks[network].label + '.'}
+                  </Text>
+                </View>
+              ) : null}
+              <View style={styles.settingsSection}>
+                <SettingsGroup>
+                  <SettingsRow title="Turn off PIN" danger onPress={() => setStep({ kind: 'verify', action: 'off' })} disabled={busy} />
+                </SettingsGroup>
+                <Text style={styles.hint}>Turning off the PIN also removes the decoy PIN.</Text>
+              </View>
+            </>
+          ) : null}
+        </>
+      )}
+      <SecondaryButton label="Back to Settings" onPress={onBack} />
+    </>
+  );
+}
+
+function ActivityContent({ network, activity, canSpeedUp, onPrepareSpeedUp, onSend, onBroadcastChange, onClose }: {
+  network: PearlNetwork;
+  activity: WalletActivity;
+  canSpeedUp: boolean;
+  onPrepareSpeedUp: (txid: string) => Promise<PreparedSend>;
+  onSend: (payment: PreparedSend) => Promise<SendOutcome>;
+  onBroadcastChange: (inProgress: boolean) => void;
+  onClose: () => void;
+}) {
   const received = activity.kind === 'receive';
   const amount = formatPrl(Math.abs(activity.amountGrains));
   const sign = activity.kind === 'self' || activity.amountGrains === 0 ? '' : received ? '+' : '−';
   const icon = activity.kind === 'self' ? 'repeat' : received ? 'arrow-down' : 'arrow-up';
+  const [review, setReview] = useState<PreparedSend | null>(null);
+  const [receipt, setReceipt] = useState<{ status: 'accepted' | 'unknown'; txid: string } | null>(null);
+  const [working, setWorking] = useState<'prepare' | 'broadcast' | null>(null);
+  const [error, setError] = useState('');
+  const inFlight = useRef(false);
+  const stuck = !received && !activity.confirmed;
+  const networkName = 'Pearl ' + pearlNetworks[network].label;
+
+  async function prepareFaster() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setWorking('prepare');
+    setError('');
+    try {
+      setReview(await onPrepareSpeedUp(activity.id));
+    } catch (failure) {
+      haptic('error');
+      setError(failure instanceof Error ? failure.message : 'Could not speed up this transfer.');
+    } finally {
+      setWorking(null);
+      inFlight.current = false;
+    }
+  }
+
+  async function confirmFaster(payment: PreparedSend) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setWorking('broadcast');
+    onBroadcastChange(true);
+    setError('');
+    try {
+      const result = await onSend(payment);
+      if (result.status === 'rejected') {
+        haptic('error');
+        setError(result.message);
+        setReview(null);
+      } else {
+        haptic(result.status === 'accepted' ? 'success' : 'warning');
+        setReceipt(result);
+      }
+    } catch {
+      haptic('warning');
+      setError('Transfer status is unavailable. Check Activity before trying again.');
+      setReview(null);
+    } finally {
+      setWorking(null);
+      onBroadcastChange(false);
+      inFlight.current = false;
+    }
+  }
+
+  if (receipt) return <TransferReceipt network={network} status={receipt.status} txid={receipt.txid} onClose={onClose} />;
+
+  if (review) {
+    const oldFee = review.replaces?.feeGrains ?? 0;
+    return (
+      <>
+        {working === 'broadcast' ? (
+          <>
+            <SendingMark />
+            <SheetHeading icon={null} title="Sending…" description={'Submitting to ' + networkName + '.'} />
+          </>
+        ) : (
+          <SheetHeading icon="arrow-up" pearl="out" title="Speed up transfer" description="Same payment, higher fee" />
+        )}
+        <Text style={styles.activityAmount}>{formatPrl(review.amountGrains)} PRL</Text>
+        <View style={styles.reviewList}>
+          <AddressBlock label="To" address={review.recipient} />
+          <View style={styles.reviewDivider} />
+          <ReviewRow label="Current fee" value={`${formatPrl(oldFee)} PRL`} />
+          <ReviewRow label="New fee" value={`${formatPrl(review.feeGrains)} PRL`} />
+          {review.tipGrains ? <ReviewRow label="Pearlet tip" value={`${formatPrl(review.tipGrains)} PRL`} /> : null}
+          <ReviewRow label="Speed" value={speedLabels.fast.title + ', ' + speedLabels.fast.hint} />
+          <View style={styles.reviewDivider} />
+          <ReviewRow strong label="Total" value={`${formatPrl(review.amountGrains + review.feeGrains + (review.tipGrains ?? 0))} PRL`} />
+        </View>
+        <Text style={styles.centerHint}>
+          This replaces the pending transfer. Only one of them can confirm, so the payment is never made twice.
+        </Text>
+        <SheetButton
+          label={working ? 'Submitting' : 'Authenticate and speed up'}
+          icon={working ? undefined : 'zap'}
+          disabled={Boolean(working)}
+          onPress={() => confirmFaster(review)}
+        />
+        <SecondaryButton label="Cancel" disabled={Boolean(working)} onPress={() => setReview(null)} />
+      </>
+    );
+  }
 
   return (
     <>
@@ -2539,6 +2939,16 @@ function ActivityContent({ network, activity }: { network: PearlNetwork; activit
         ) : null}
         <AddressBlock label="Transaction ID" address={activity.id} copyLabel="Copy transaction ID" />
       </View>
+      {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+      {stuck && canSpeedUp ? (
+        <SheetButton
+          label={working ? 'Preparing' : 'Speed up'}
+          icon={working ? undefined : 'zap'}
+          busy={working === 'prepare'}
+          disabled={Boolean(working)}
+          onPress={() => void prepareFaster()}
+        />
+      ) : null}
       <ExplorerButton network={network} txid={activity.id} />
     </>
   );
@@ -2739,6 +3149,22 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(22, 19, 31, 0.08)',
     backgroundColor: palette.glassStrong,
   },
+  pearlChoiceRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  payoutRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 2 },
+  payoutAmount: { color: palette.positive, fontSize: 14, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  pearlChoiceTarget: { flex: 1 },
+  pearlChoiceFrozen: { backgroundColor: 'rgba(22, 19, 31, 0.03)' },
+  freezeButton: {
+    width: 40,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(22, 19, 31, 0.08)',
+    backgroundColor: palette.glassStrong,
+  },
+  freezeButtonOn: { borderColor: accent },
   pearlDot: { width: 26, height: 26, resizeMode: 'contain' },
   pearlDotIdle: { opacity: 0.45 },
   pearlAmount: { flex: 1, color: ink, fontSize: 15, fontWeight: '600', fontVariant: ['tabular-nums'] },
