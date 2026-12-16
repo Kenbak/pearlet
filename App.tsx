@@ -4,6 +4,7 @@ import {
   Animated,
   Linking,
   Easing,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -551,7 +552,8 @@ function WalletHome({
           onSelectWallet={onSelectWallet}
           onAddWallet={onAddWallet}
           onRenameWallet={onRenameWallet}
-          onSupport={() => setSheet({ kind: 'send', request: { address: supportAddress, label: 'Support Pearlet' } })}
+          // App Review (guideline 3.1.1) treats paying the developer outside In-App Purchase as a donation, so iOS has no Support row.
+          onSupport={Platform.OS === 'ios' ? undefined : () => setSheet({ kind: 'send', request: { address: supportAddress, label: 'Support Pearlet' } })}
         />
       ) : null}
     </SafeAreaView>

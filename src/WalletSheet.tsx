@@ -682,7 +682,8 @@ function SendContent({
   // Max: spend everything and take the fee (and tip) out of the amount.
   const [sendAll, setSendAll] = useState(false);
   const { preferences: sendPreferences, setPreference: setSendPreference } = usePreferences();
-  const tipAvailable = network === 'mainnet';
+  // No tip on iOS: App Review (guideline 3.1.1) treats it as a donation outside In-App Purchase.
+  const tipAvailable = network === 'mainnet' && Platform.OS !== 'ios';
   const withTip = tipAvailable && sendPreferences.supportTip;
   // null spends automatically; otherwise only these outpoints.
   const [chosenPearls, setChosenPearls] = useState<string[] | null>(null);
